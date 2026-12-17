@@ -7,6 +7,7 @@
 #include <iostream>
 #include <string>
 #include <set>
+#include <map>
 
 //////////////////////////////////////////////////////////////
 //////////////////////////////////////////////////////////////
@@ -171,6 +172,29 @@ static int EnsureTxtAsCrvLayer(CRhinoDoc* doc)
   return txt_layer_index;
 }
 
+// Reusable codes end in -RA, -RB, ... . Compare the entire code.
+static std::wstring ReusableTemplateCode(ON_wString name)
+{
+    name.TrimLeftAndRight();
+    name.MakeUpper();
+    std::wstring code = static_cast<const wchar_t*>(name);
+    const size_t suffix = code.rfind(L"-R");
+    if (suffix == std::wstring::npos || suffix == 0 || suffix + 2 == code.size())
+        return {};
+    for (size_t i = suffix + 2; i < code.size(); ++i)
+    {
+        if (code[i] < L'A' || code[i] > L'Z')
+            return {};
+    }
+    return code;
+}
+
+static std::wstring ObjectReusableTemplateCode(const CRhinoObject& object)
+{
+    const ON_Annotation* annotation = ON_Annotation::Cast(object.Geometry());
+    return ReusableTemplateCode(annotation ? annotation->PlainText() : object.Attributes().m_name);
+}
+
 CRhinoCommand::result CCommandANM_AppendGeometry::RunCommand(const CRhinoCommandContext& context)
 {
     // Variables
@@ -231,6 +255,7 @@ CRhinoCommand::result CCommandANM_AppendGeometry::RunCommand(const CRhinoCommand
 
     int merged_files = 0;
     int file_index = 0;
+    std::set<std::wstring> imported_template_codes;
     for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(path))
     {
         if (!entry.is_regular_file() || entry.path().extension() != L".3dm")
@@ -377,6 +402,39 @@ CRhinoCommand::result CCommandANM_AppendGeometry::RunCommand(const CRhinoCommand
         }
         RhinoApp().Print(L"Total objects in file: %d\n", total_objects);
 
+        // Decide what to skip in source coordinates, before adding any objects.
+        // All components with the same code in this file belong to one template.
+        std::map<std::wstring, ON_BoundingBox> reusable_bounds;
+        std::vector<ON_BoundingBox> retained_bounds;
+        CRhinoObjectIterator template_it(doc_sn,
+            CRhinoObjectIterator::undeleted_objects,
+            CRhinoObjectIterator::active_and_reference_objects);
+        for (CRhinoObject* object = template_it.First(); object; object = template_it.Next())
+        {
+            const int layer_index = object->Attributes().m_layer_index;
+            if (target_layer_indices.count(layer_index) == 0 ||
+                temp_doc->m_layer_table[layer_index].Name() != L"Crv_Plantilla_XY")
+                continue;
+
+            const std::wstring code = ObjectReusableTemplateCode(*object);
+            if (code.empty())
+                retained_bounds.push_back(object->BoundingBox());
+            else
+                reusable_bounds[code].Union(object->BoundingBox());
+        }
+
+        std::set<std::wstring> skipped_codes;
+        for (const auto& entry : reusable_bounds)
+        {
+            if (imported_template_codes.count(entry.first) > 0)
+            {
+                skipped_codes.insert(entry.first);
+                RhinoApp().Print(L"   Skipping previously imported template: %s\n", entry.first.c_str());
+            }
+            else
+                retained_bounds.push_back(entry.second);
+        }
+
         int copied_count = 0;
         CRhinoObjectIterator it(
             doc_sn,
@@ -386,6 +444,27 @@ CRhinoCommand::result CCommandANM_AppendGeometry::RunCommand(const CRhinoCommand
         ON_Xform move_xform = ON_Xform::TranslationTransformation(ON_3dVector(move * file_index, 0.0, 0.0));
         for (CRhinoObject* obj = it.First(); obj != nullptr; obj = it.Next()) {
             if (target_layer_indices.count(obj->Attributes().m_layer_index) > 0) {
+                const std::wstring code = ObjectReusableTemplateCode(*obj);
+                if (skipped_codes.count(code) > 0)
+                    continue;
+
+                // Unnamed axes and marks are associated spatially only when
+                // wholly inside a skipped template and outside retained ones.
+                const ON_BoundingBox bounds = obj->BoundingBox();
+                const ON_wString layer_name = temp_doc->m_layer_table[obj->Attributes().m_layer_index].Name();
+                if (code.empty() && bounds.IsValid() &&
+                    (layer_name == L"Axis" || layer_name == L"Marcas_Plantillas" ||
+                     layer_name == L"Crv_Plantilla_XY"))
+                {
+                    bool in_skipped = false;
+                    for (const auto& skipped : skipped_codes)
+                        in_skipped = in_skipped || reusable_bounds.at(skipped).Includes(bounds);
+                    bool in_retained = false;
+                    for (const auto& retained : retained_bounds)
+                        in_retained = in_retained || retained.Includes(bounds);
+                    if (in_skipped && !in_retained)
+                        continue;
+                }
                 CRhinoObjectAttributes attr = obj->Attributes();
 
                 // Get the source layer and build full path
@@ -508,13 +587,15 @@ CRhinoCommand::result CCommandANM_AppendGeometry::RunCommand(const CRhinoCommand
 
                 const ON_Geometry* geom = obj->Geometry();
                 if (geom) {
+                    const int previous_copied_count = copied_count;
                     std::unique_ptr<ON_Geometry> moved_geom(geom->Duplicate());
                     if (moved_geom)
                         moved_geom->Transform(move_xform);
                     if (const ON_Brep* brep = ON_Brep::Cast(moved_geom.get())) 
                     {
                         // Add brep
-                        doc->AddBrepObject(*brep, &attr);
+                        if (!doc->AddBrepObject(*brep, &attr))
+                            continue;
                         ++copied_count;
 
                         // After placing a Brep, extract border (naked edges) to PRE::CrvContour layer
@@ -525,21 +606,25 @@ CRhinoCommand::result CCommandANM_AppendGeometry::RunCommand(const CRhinoCommand
                         }
                     } else if (const ON_Curve* curve = ON_Curve::Cast(moved_geom.get())) 
                     {
-                        doc->AddCurveObject(*curve, &attr);
+                        if (!doc->AddCurveObject(*curve, &attr))
+                            continue;
                         ++copied_count;
                     } else if (const ON_Mesh* mesh = ON_Mesh::Cast(moved_geom.get())) 
                     {
-                        doc->AddMeshObject(*mesh, &attr);
+                        if (!doc->AddMeshObject(*mesh, &attr))
+                            continue;
                         ++copied_count;
                     }
                     else if (const ON_Extrusion* extrusion = ON_Extrusion::Cast(moved_geom.get()))
                     {
-                        doc->AddExtrusionObject(*extrusion, &attr);
+                        if (!doc->AddExtrusionObject(*extrusion, &attr))
+                            continue;
                         ++copied_count;
                     }
                     else if (const ON_Surface* surface = ON_Surface::Cast(moved_geom.get()))
                     {
-                        doc->AddSurfaceObject(*surface, &attr);
+                        if (!doc->AddSurfaceObject(*surface, &attr))
+                            continue;
                         ++copied_count;
                     }
                     else if (const ON_Leader* leader = ON_Leader::Cast(moved_geom.get()))
@@ -617,6 +702,9 @@ CRhinoCommand::result CCommandANM_AppendGeometry::RunCommand(const CRhinoCommand
                     {
                         RhinoApp().Print(L"⚠️ Used AddObject for geometry type: %S\n", typeid(*geom).name());
                     }
+                    if (copied_count > previous_copied_count && !code.empty() &&
+                        layer_name == L"Crv_Plantilla_XY")
+                        imported_template_codes.insert(code);
                 }
             }
         }
